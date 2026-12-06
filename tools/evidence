@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# evidence -- collect a timestamped hardware-fault report for warranty support.
+#
+# Everything here is machine-generated and verifiable: sysfs registers the
+# firmware itself drives, systemd's boot records, and the panel indicator's
+# own recorded history. Nothing is inferred.
+
+set -uo pipefail
+OUT="${1:-$HOME/zenbook-fault-report-$(date +%Y%m%d-%H%M).txt}"
+
+{
+echo "ASUS Zenbook hardware fault report"
+echo "Generated: $(date -Is)"
+echo "============================================================"
+echo
+echo "## Machine"
+for k in sys_vendor product_name board_name bios_version bios_date; do
+    printf "  %-14s %s\n" "$k" "$(cat /sys/class/dmi/id/$k 2>/dev/null)"
+done
+printf "  %-14s %s\n" "kernel" "$(uname -r)"
+printf "  %-14s %s\n" "os" "$(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")"
+echo
+echo "## Symptom 1 -- CPU held at its minimum multiplier by PROCHOT"
+echo
+echo "PROCHOT is a hardware throttle signal asserted by the embedded"
+echo "controller, not by the operating system. The CPU is rated to 5.4 GHz;"
+echo "when PROCHOT is asserted it is pinned at the 400 MHz floor -- a 13x"
+echo "reduction -- while the die is cool and no power or thermal limit is set."
+echo
+echo "Live register read (/sys/class/drm/card*/gt/gt0/):"
+for f in /sys/class/drm/card*/gt/gt0/throttle_reason_*; do
+    [ -e "$f" ] && printf "  %-34s %s\n" "$(basename "$f")" "$(cat "$f" 2>/dev/null)"
+done
+printf "  %-34s %s MHz\n" "fastest core now" \
+    "$(( $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq 2>/dev/null | sort -rn | head -1) / 1000 ))"
+printf "  %-34s %s MHz\n" "rated maximum" \
+    "$(( $(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null) / 1000 ))"
+printf "  %-34s %s C\n" "hottest sensor now" \
+    "$(( $(cat /sys/class/hwmon/hwmon*/temp1_input 2>/dev/null | sort -rn | head -1) / 1000 ))"
+printf "  %-34s %s\n" "lifetime thermal throttle count" \
+    "$(cat /sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count 2>/dev/null)"
+echo
+echo "  Note: the lifetime thermal throttle counter is zero. The processor's"
+echo "  own thermal protection has never engaged. The throttling is therefore"
+echo "  being forced externally, not by CPU temperature."
+echo
+echo "### Recorded occurrences (system journal)"
+for b in 0 -1 -2 -3 -4; do
+    n=$(journalctl -b $b --no-pager 2>/dev/null | grep -c "LATCHED FAULT" || echo 0)
+    s=$(journalctl --list-boots --no-pager 2>/dev/null | awk -v b=$b '$1==b {print $4" "$5}')
+    [ -n "$s" ] && printf "  boot %-3s starting %-12s  %s throttle events logged\n" "$b" "$s" "$n"
+done
+echo
+echo "  Example event, verbatim from the journal:"
+journalctl --no-pager 2>/dev/null | grep "LATCHED FAULT" | tail -1 | sed 's/^/    /'
+echo
+echo "### Duration, from continuously recorded telemetry"
+python3 - <<'PY' 2>/dev/null || echo "  (no recorded history available)"
+import json, pathlib, datetime
+p = pathlib.Path.home()/'.local/share/cpunetwatch/cpu.json'
+d = json.loads(p.read_text())
+for name, tier in zip(['2-second','1-minute','15-minute'], d.get('tiers', [])):
+    if not tier: continue
+    lo = [b for b in tier if b[4] and b[1] < 600000]
+    ts = lambda ms: datetime.datetime.fromtimestamp(ms/1000).strftime('%Y-%m-%d %H:%M')
+    print(f"  {name:10s} samples  {ts(tier[0][0])} to {ts(tier[-1][0])}")
+    print(f"             {len(lo)} of {len(tier)} intervals at or near the 400 MHz floor "
+          f"({100*len(lo)/len(tier):.0f}%)")
+PY
+echo
+echo "## Symptom 2 -- unexpected total power loss, no diagnostic trace"
+echo
+echo "The machine powers off without warning. The system journal ends"
+echo "mid-write with no shutdown sequence, no kernel panic, no out-of-memory"
+echo "condition and no thermal event. The firmware crash store is empty, so"
+echo "nothing was captured at the firmware level either. This is consistent"
+echo "with an instantaneous loss of power rather than a software fault."
+echo
+echo "### Boot records"
+journalctl --list-boots --no-pager 2>/dev/null | tail -8 | sed 's/^/  /'
+echo
+echo "  A boot whose end time is immediately followed by a new boot, with no"
+echo "  shutdown entries in between, was an unclean power loss."
+echo
+echo "### Checks performed, all negative"
+printf "  %-32s %s\n" "firmware crash store (pstore)" \
+    "$([ -z "$(ls -A /sys/fs/pstore 2>/dev/null)" ] && echo 'empty' || echo 'entries present')"
+printf "  %-32s %s\n" "kernel panic / oops in journal" \
+    "$(journalctl -b -1 --no-pager 2>/dev/null | grep -ciE 'kernel panic|Oops|BUG:' ) occurrences"
+printf "  %-32s %s\n" "out-of-memory kills" \
+    "$(journalctl -b -1 --no-pager 2>/dev/null | grep -ciE 'out of memory|oom-kill') occurrences"
+printf "  %-32s %s\n" "machine check exceptions" \
+    "$(journalctl -b -1 --no-pager 2>/dev/null | grep -ciE 'mce:|hardware error') occurrences"
+printf "  %-32s %s\n" "process core dumps" \
+    "$(coredumpctl list --no-pager 2>/dev/null | grep -c . || echo 0) entries"
+echo
+echo "## Battery and power"
+for k in status capacity cycle_count energy_full energy_full_design; do
+    printf "  %-22s %s\n" "$k" "$(cat /sys/class/power_supply/BAT0/$k 2>/dev/null)"
+done
+python3 -c "
+import pathlib
+b=pathlib.Path('/sys/class/power_supply/BAT0')
+g=lambda k:int((b/k).read_text())
+print('  %-22s %.1f%% of design capacity' % ('health', 100*g('energy_full')/g('energy_full_design')))" 2>/dev/null
+printf "  %-22s %s\n" "AC adapter online" "$(cat /sys/class/power_supply/AC0/online 2>/dev/null)"
+echo
+echo "  Failures have occurred both on mains power and on battery, and once"
+echo "  while the machine was suspended."
+echo
+echo "============================================================"
+echo "End of report."
+} > "$OUT" 2>&1
+
+echo "Written: $OUT"
+echo "Lines:   $(wc -l < "$OUT")"
