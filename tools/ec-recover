@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Try to recover the EC-side interfaces (USB-C/UCSI, Fn-row hotkeys) in
+# software, escalating only as far as needed. Stops at the first step that
+# works. Does NOT reboot or suspend; see the note it prints at the end.
+#
+# Background: on this machine the EC intermittently stops answering ACPI.
+# UCSI's PPM init then fails and /sys/class/typec/ ends up empty, and the
+# Fn-row keys stop being delivered. A plain reboot does not always clear it.
+set -u
+
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+ok()   { printf '   \033[32m%s\033[0m\n' "$*"; }
+bad()  { printf '   \033[31m%s\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Needs root; re-running under sudo." >&2
+    exec sudo -- "$0" "$@"
+fi
+
+ports()   { ls /sys/class/typec/ 2>/dev/null | grep -c . ; }
+psy()     { ls /sys/class/power_supply/ 2>/dev/null | grep -c ucsi ; }
+state()   { echo "typec ports=$(ports)  ucsi power-supplies=$(psy)"; }
+
+say "Before"
+info "$(state)"
+info "power supplies: $(ls /sys/class/power_supply/ | tr '\n' ' ')"
+
+if [ "$(ports)" -gt 0 ]; then
+    ok "Type-C already enumerated; nothing to recover on the UCSI side."
+else
+
+  # ---- Step 1: rebind the platform driver (re-runs PPM init) --------------
+  say "Step 1 — rebind ucsi_acpi to USBC000:00"
+  mark=$(date '+%Y-%m-%d %H:%M:%S')
+  if echo USBC000:00 > /sys/bus/platform/drivers/ucsi_acpi/unbind 2>/dev/null; then
+      ok "unbound"
+  else
+      bad "unbind failed (already unbound?)"
+  fi
+  sleep 2
+  if echo USBC000:00 > /sys/bus/platform/drivers/ucsi_acpi/bind 2>/dev/null; then
+      ok "rebound"
+  else
+      bad "bind failed"
+  fi
+  sleep 3
+  info "$(state)"
+  journalctl -k --since "$mark" --no-pager 2>/dev/null | grep -iE 'ucsi|typec' | sed 's/^/   | /' | tail -10
+
+  # ---- Step 2: full module reload ----------------------------------------
+  if [ "$(ports)" -eq 0 ]; then
+      say "Step 2 — reload the UCSI module stack"
+      mark=$(date '+%Y-%m-%d %H:%M:%S')
+      modprobe -r ucsi_acpi 2>&1 | sed 's/^/   /'
+      modprobe -r typec_ucsi 2>&1 | sed 's/^/   /'
+      sleep 2
+      modprobe typec_ucsi 2>&1 | sed 's/^/   /'
+      modprobe ucsi_acpi  2>&1 | sed 's/^/   /'
+      sleep 4
+      info "$(state)"
+      journalctl -k --since "$mark" --no-pager 2>/dev/null | grep -iE 'ucsi|typec' | sed 's/^/   | /' | tail -10
+  fi
+
+  if [ "$(ports)" -gt 0 ]; then
+      ok "USB-C recovered in software."
+  else
+      bad "USB-C did NOT recover — the EC is not answering ACPI at all."
+  fi
+fi
+
+# ---- Step 3: hotkey delivery path ------------------------------------------
+say "Step 3 — reload the ASUS hotkey driver"
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+before_input=$(ls /sys/devices/platform/asus-nb-wmi/input/ 2>/dev/null | tr '\n' ' ')
+info "hotkey input device before: ${before_input:-none}"
+if modprobe -r asus_nb_wmi 2>&1 | sed 's/^/   /'; then :; fi
+sleep 2
+modprobe asus_nb_wmi 2>&1 | sed 's/^/   /'
+sleep 3
+after_input=$(ls /sys/devices/platform/asus-nb-wmi/input/ 2>/dev/null | tr '\n' ' ')
+info "hotkey input device after:  ${after_input:-none}"
+journalctl -k --since "$mark" --no-pager 2>/dev/null | grep -iE 'asus' | sed 's/^/   | /' | tail -10
+
+say "After"
+info "$(state)"
+info "backlight: $(cat /sys/class/backlight/intel_backlight/brightness)/$(cat /sys/class/backlight/intel_backlight/max_brightness)"
+info "prochot=$(cat /sys/class/drm/card*/gt/gt0/throttle_reason_prochot 2>/dev/null | head -1)  maxMHz=$(($(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq | sort -rn | head -1)/1000))"
+
+cat <<'EOF'
+
+   Now test the Fn keys:
+       python3 ~/dev/cpunetwatch/tools/fnwatch.py 30
+   and press volume up/down, mute, brightness up/down.
+
+   If they are still silent and typec ports are still 0, no software path
+   is left: the EC keeps its own state and is powered from the (sealed)
+   battery, so nothing the OS can say will power-cycle it. The 15-30s
+   power-button hold is a command the EC firmware itself implements.
+EOF

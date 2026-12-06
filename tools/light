@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Screen and keyboard backlight control that does not depend on the Fn keys.
+#
+# On this machine (ASUS UX3405CA) the EC stopped delivering the ACPI/WMI
+# hotkey notifications, so the brightness and keyboard-backlight keys send
+# no input events at all, while the plain-scancode keys (volume) still work.
+# This drives the same D-Bus interfaces GNOME's own handlers use, so the
+# on-screen indicator still appears.
+#
+#   light screen up | down
+#   light kbd up | down | cycle | off | <0-3>
+#   light status
+set -u
+
+GSD_DEST=org.gnome.SettingsDaemon.Power
+GSD_PATH=/org/gnome/SettingsDaemon/Power
+UP_DEST=org.freedesktop.UPower
+UP_PATH=/org/freedesktop/UPower/KbdBacklight
+
+gsd() {  # gsd <Screen|Keyboard> <StepUp|StepDown>
+    gdbus call --session --dest "$GSD_DEST" --object-path "$GSD_PATH" \
+        --method "org.gnome.SettingsDaemon.Power.$1.$2" 2>/dev/null
+}
+kbd_get()  { gdbus call --system --dest "$UP_DEST" --object-path "$UP_PATH" \
+             --method "$UP_DEST.KbdBacklight.GetBrightness" 2>/dev/null \
+             | tr -dc '0-9'; }
+kbd_max()  { gdbus call --system --dest "$UP_DEST" --object-path "$UP_PATH" \
+             --method "$UP_DEST.KbdBacklight.GetMaxBrightness" 2>/dev/null \
+             | tr -dc '0-9'; }
+kbd_set()  { gdbus call --system --dest "$UP_DEST" --object-path "$UP_PATH" \
+             --method "$UP_DEST.KbdBacklight.SetBrightness" "$1" >/dev/null 2>&1; }
+
+usage() { sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+case "${1:-}" in
+screen)
+    case "${2:-}" in
+        up)   gsd Screen StepUp   >/dev/null || exit 1 ;;
+        down) gsd Screen StepDown >/dev/null || exit 1 ;;
+        *)    usage ;;
+    esac
+    ;;
+kbd)
+    max=$(kbd_max); max=${max:-3}
+    cur=$(kbd_get); cur=${cur:-0}
+    case "${2:-}" in
+        up)    [ "$cur" -lt "$max" ] && cur=$((cur+1)) ;;
+        down)  [ "$cur" -gt 0 ]      && cur=$((cur-1)) ;;
+        cycle) cur=$(( (cur+1) % (max+1) )) ;;
+        off)   cur=0 ;;
+        ''|*[!0-9]*) usage ;;
+        *)     cur="$2"; [ "$cur" -gt "$max" ] && cur="$max" ;;
+    esac
+    # Prefer gsd so the GNOME OSD shows; fall back to UPower directly.
+    if ! kbd_set "$cur"; then
+        echo "could not set keyboard backlight" >&2; exit 1
+    fi
+    echo "keyboard backlight: $cur / $max"
+    ;;
+status)
+    b=$(cat /sys/class/backlight/intel_backlight/brightness 2>/dev/null)
+    m=$(cat /sys/class/backlight/intel_backlight/max_brightness 2>/dev/null)
+    echo "screen:   ${b:-?} / ${m:-?}"
+    echo "keyboard: $(kbd_get) / $(kbd_max)"
+    ;;
+*) usage ;;
+esac
