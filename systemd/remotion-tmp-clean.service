@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove orphaned remotion webpack bundles from /tmp
+Documentation=file:%h/dev/cpunetwatch/tools/remotion-tmp-clean
+
+[Service]
+Type=oneshot
+ExecStart=%h/dev/cpunetwatch/tools/remotion-tmp-clean --quiet
+Nice=10
+IOSchedulingClass=idle

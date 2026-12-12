@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly sweep for orphaned remotion /tmp bundles
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+Persistent=true
+AccuracySec=5min
+
+[Install]
+WantedBy=timers.target

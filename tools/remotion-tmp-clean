@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# remotion-tmp-clean — remove orphaned remotion webpack bundles from /tmp.
+#
+# WHY THIS EXISTS
+#   Remotion writes /tmp/remotion-webpack-bundle-XXXXXX for each render/bundle()
+#   call and deletes it on clean exit. A SIGKILLed render leaks it. Each is
+#   3-4 GB; 117 of them once filled this disk to 99%.
+#
+# WHY NOT JUST "DELETE IF OLDER THAN N HOURS"
+#   A bundle is written once at creation, then only ever read. Reading does not
+#   update mtime, so a render that has been running for hours sits on a bundle
+#   whose mtime says "hours old" -- an age-only rule deletes it mid-render.
+#   atime is no better: any du/find/backup traversal bumps it.
+#
+#   So gate on process liveness instead. A bundle created BEFORE the oldest
+#   running remotion process started cannot belong to any of them, whatever its
+#   age. When nothing is running at all, every bundle is an orphan by definition.
+#
+# USAGE
+#   remotion-tmp-clean [-n|--dry-run] [-q|--quiet] [--scratchpads]
+#
+#     -n   show what would go, delete nothing
+#     -q   only speak when something was removed (for timer use)
+#     --scratchpads  also prune regenerable remotion caches inside idle Claude
+#                    session scratchpads (chrome-headless-shell downloads and
+#                    remotion-production webpack packs). Opt-in; not run by the
+#                    timer. These re-download/rebuild on demand.
+
+set -uo pipefail
+
+GRACE_MIN=10        # never touch a bundle younger than this, even if nothing runs
+SCRATCH_AGE_H=24    # --scratchpads: only touch caches untouched for this long
+DRY=0; QUIET=0; SCRATCH=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n|--dry-run)    DRY=1 ;;
+        -q|--quiet)      QUIET=1 ;;
+        --scratchpads)   SCRATCH=1 ;;
+        -h|--help)       sed -n '2,30p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+say() { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; }
+human() { numfmt --to=iec-i --suffix=B --format='%.1f' "${1:-0}" 2>/dev/null || echo "${1}B"; }
+
+# --- the liveness gate -------------------------------------------------------
+# /proc/<pid> mtime is the process start time, which is what we compare against.
+cutoff=$(( $(date +%s) - GRACE_MIN * 60 ))
+live_desc="nothing running; grace period ${GRACE_MIN}m"
+
+for p in $(pgrep -f 'remotion|chrome-headless-shell' 2>/dev/null); do
+    st=$(stat -c %Y "/proc/$p" 2>/dev/null) || continue
+    if [ "$st" -lt "$cutoff" ]; then
+        cutoff=$st
+        live_desc="oldest live remotion process started $(date -d "@$st" '+%F %T')"
+    fi
+done
+
+say "gate: $live_desc"
+say "gate: removing bundles with mtime before $(date -d "@$cutoff" '+%F %T')"
+
+# --- bundles -----------------------------------------------------------------
+freed=0; n=0; kept=0
+for d in /tmp/remotion-webpack-bundle-*; do
+    [ -d "$d" ] || continue
+    m=$(stat -c %Y "$d" 2>/dev/null) || continue
+    if [ "$m" -ge "$cutoff" ]; then
+        kept=$((kept + 1))
+        say "  keep $d  (mtime $(date -d "@$m" '+%F %T'))"
+        continue
+    fi
+    sz=$(du -sb --one-file-system "$d" 2>/dev/null | cut -f1); sz=${sz:-0}
+    freed=$((freed + sz)); n=$((n + 1))
+    [ "$DRY" -eq 1 ] || rm -rf --one-file-system -- "$d"
+done
+
+# --- optional: regenerable caches in idle session scratchpads ----------------
+if [ "$SCRATCH" -eq 1 ]; then
+    say "scratchpads: pruning caches untouched for ${SCRATCH_AGE_H}h"
+    while IFS= read -r c; do
+        [ -d "$c" ] || continue
+        # skip anything a live process still has open
+        if ls -l /proc/*/cwd /proc/*/fd/* 2>/dev/null | grep -qF "$c"; then
+            say "  in use, skipping $c"; continue
+        fi
+        sz=$(du -sb --one-file-system "$c" 2>/dev/null | cut -f1); sz=${sz:-0}
+        freed=$((freed + sz)); n=$((n + 1))
+        [ "$DRY" -eq 1 ] || rm -rf --one-file-system -- "$c"
+    done < <(find /tmp/claude-1000 -maxdepth 9 -type d \
+                  \( -name 'chrome-headless-shell' -o -name 'remotion-production-*' \) \
+                  -mmin "+$((SCRATCH_AGE_H * 60))" 2>/dev/null)
+fi
+
+# --- report ------------------------------------------------------------------
+verb="removed"; [ "$DRY" -eq 1 ] && verb="would remove"
+if [ "$n" -gt 0 ]; then
+    printf '%s %d orphaned item(s), %s freed%s\n' \
+        "$verb" "$n" "$(human "$freed")" "$([ "$kept" -gt 0 ] && echo ", kept $kept in use")"
+else
+    say "nothing to remove${kept:+ (kept $kept in use)}"
+fi
