@@ -37,6 +37,10 @@ import {
 import {
     USAGE_STATE, usageCommand, parseUsage, classifyUsage, panelText,
 } from './usage.js';
+import {
+    SHELL_STATE, readShellMemory, classifyShell, formatMem, panelMem,
+    formatUptime, growthMbPerDay, daysToCritical, WARN_MB, CRITICAL_MB,
+} from './shell.js';
 
 /**
  * Spawn with stdin pinned to /dev/null.
@@ -94,6 +98,8 @@ const CLAUDE_MARK = 'claude-symbolic.svg';
 const CLAUDE_POLL_SECONDS = 30;
 const USAGE_POLL_SECONDS = 300;
 const USAGE_TIMEOUT_SECONDS = 30;
+const SHELL_POLL_SECONDS = 30;
+const SHELL_PANEL_ICON = 'utilities-system-monitor-symbolic';
 
 const TERMINAL = ['gnome-terminal', '--'];
 const TERMINAL_WITH_CWD = cwd =>
@@ -1911,6 +1917,158 @@ class UsageIndicator extends PanelMenu.Button {
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ *
+ * gnome-shell's own memory
+ *
+ * The shell runs a full SpiderMonkey collection when the lock screen is
+ * dismissed, on the same thread that delivers input, so the pause grows with
+ * the live JS heap. Left running for days the shell turns every unlock into a
+ * multi-second freeze that reads exactly like failing hardware -- measured
+ * here, 822 MB unlocked promptly and 1520 MB took 23 seconds. Putting the
+ * number in the bar makes the cause legible and says when a logout is due.
+ *
+ * Nothing is spawned to read it: the extension lives inside gnome-shell, so
+ * /proc/self is the process in question.
+ * ------------------------------------------------------------------ */
+
+const ShellIndicator = GObject.registerClass(
+class ShellIndicator extends PanelMenu.Button {
+    _init() {
+        super._init(0.5, 'Shell Memory', false);
+
+        this._series = loadSeries('shell.json');
+
+        const p = buildPanelBox('netw-panel-label', 'netw-icon', SHELL_PANEL_ICON);
+        this._icon = p.icon;
+        this._label = p.label;
+        this._labelCls = new ClassSwapper(p.label);
+        this._iconCls = new ClassSwapper(p.icon);
+        this.add_child(p.box);
+
+        this._verdictGlyph = new St.Label({
+            text: '', style_class: 'cputhr-verdict-glyph',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._verdict = new St.Label({
+            text: 'Reading /proc/self\u2026', style_class: 'cputhr-verdict',
+        });
+        this._verdict.clutter_text.line_wrap = true;
+        this._verdict.clutter_text.line_wrap_mode = Pango.WrapMode.WORD_CHAR;
+        this._verdict.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        this._verdictCls = new ClassSwapper(this._verdict);
+
+        const vi = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
+        vi.add_child(this._verdictGlyph);
+        vi.add_child(this._verdict);
+        this.menu.addMenuItem(vi);
+
+        this._hero = new HeroReadout('');
+        this.menu.addMenuItem(this._hero);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._graphSection = new GraphSection('MB', [0.45, 0.85, 0.82],
+            v => formatMem(v), {floorZero: true});
+        this._graphSection.attach(this._series, null);
+        this.menu.addMenuItem(this._graphSection);
+        this.menu.connect('open-state-changed', (m, open) => {
+            if (open) {
+                this._update();
+                this._graphSection.refresh();
+            }
+        });
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addMenuItem(sectionLabel('Breakdown'));
+        this._rowAnon = new DetailRow('JS heap and anon', '\u{1F9E0}');
+        this._rowRss = new DetailRow('Resident total', '\u{1F4E6}');
+        this._rowSwap = new DetailRow('Swapped out', '\u{1F4BE}');
+        this._rowUptime = new DetailRow('Shell uptime', '\u23F1');
+        this._rowGrowth = new DetailRow('Drift', '\u{1F4C8}');
+        this._rowEta = new DetailRow('Logout due in', '\u{1F52E}');
+        for (const r of [this._rowAnon, this._rowRss, this._rowSwap,
+            this._rowUptime, this._rowGrowth, this._rowEta])
+            this.menu.addMenuItem(r);
+
+        deferFirstUpdate(this, () => this._update());
+        this._timeoutId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_LOW, SHELL_POLL_SECONDS, () => {
+                this._update();
+                return GLib.SOURCE_CONTINUE;
+            });
+        this._saveId = GLib.timeout_add_seconds(
+            GLib.PRIORITY_LOW, SAVE_SECONDS, () => {
+                if (this._series.dirty)
+                    saveSeries('shell.json', this._series);
+                return GLib.SOURCE_CONTINUE;
+            });
+    }
+
+    _update() {
+        const mem = readShellMemory();
+        const mb = mem.anonMb ?? mem.rssMb;
+        if (mb !== null)
+            this._series.push(Date.now(), mb, 0);
+
+        const perDay = growthMbPerDay(this._series);
+        const c = classifyShell(mem, perDay);
+
+        const [labelCls, iconCls, verdictCls, heroCls, pill, glyph] = {
+            [SHELL_STATE.OK]: ['netw-normal', 'ico-plain', 'cputhr-verdict-ok',
+                'cputhr-hero-ok', 'good', '\u{1F9E0}'],
+            [SHELL_STATE.WARN]: ['netw-warn', 'ico-warn', 'cputhr-verdict-warn',
+                'cputhr-hero-warn', 'warn', '\u26A0'],
+            [SHELL_STATE.CRITICAL]: ['netw-fault', 'ico-bad', 'cputhr-verdict-fault',
+                'cputhr-hero-bad', 'bad', '\u{1F525}'],
+            [SHELL_STATE.UNKNOWN]: ['netw-unknown', 'ico-dim', 'cputhr-verdict-info',
+                'cputhr-hero-ok', 'dim', '\u2754'],
+        }[c.state];
+
+        this._label.text = panelMem(mb);
+        this._labelCls.set(labelCls);
+        this._iconCls.set(iconCls);
+
+        this._verdictGlyph.text = glyph;
+        this._verdict.text = c.verdict;
+        this._verdictCls.set(verdictCls);
+
+        const [num, unit] = formatMem(mb).split(' ');
+        this._hero.setBadge(glyph);
+        this._hero.setNumber(num, heroCls);
+        this._hero.setUnit(unit ?? '');
+        this._hero.setSub(`gnome-shell \u00b7 up ${formatUptime(mem.uptimeSec)}`);
+        this._hero.setCaption(
+            `warns at ${formatMem(WARN_MB)}, stalls unlock by ${formatMem(CRITICAL_MB)}`);
+        this._hero.setFill(mb === null ? 0 : Math.min(mb / CRITICAL_MB, 1),
+            c.state === SHELL_STATE.CRITICAL ? 'cputhr-meter-fill-bad'
+                : c.state === SHELL_STATE.WARN ? 'cputhr-meter-fill-warn' : null);
+
+        this._rowAnon.setValue(formatMem(mem.anonMb), pill);
+        this._rowRss.setValue(formatMem(mem.rssMb), 'dim');
+        this._rowSwap.setValue(formatMem(mem.swapMb),
+            mem.swapMb > 0 ? 'warn' : 'dim');
+        this._rowUptime.setValue(formatUptime(mem.uptimeSec), 'dim');
+        this._rowGrowth.setValue(
+            perDay === null ? 'measuring\u2026' : `${formatMem(Math.round(perDay))}/day`,
+            perDay !== null && perDay > 100 ? 'warn' : 'dim');
+
+        const eta = daysToCritical(mb, perDay);
+        this._rowEta.setValue(
+            eta === null ? '\u2014' : eta < 1 ? 'today' : `${Math.round(eta)} d`,
+            eta !== null && eta < 2 ? 'bad' : 'dim');
+    }
+
+    destroy() {
+        for (const id of ['_timeoutId', '_saveId', '_firstUpdateId']) {
+            if (this[id]) {
+                GLib.Source.remove(this[id]);
+                this[id] = null;
+            }
+        }
+        saveSeries('shell.json', this._series);
+        super.destroy();
+    }
+});
+
 export default class CpuThrottleWatchExtension extends Extension {
     enable() {
         this._cpu = new ThrottleIndicator(this.path);
@@ -1923,6 +2081,8 @@ export default class CpuThrottleWatchExtension extends Extension {
         Main.panel.addToStatusArea(`${this.uuid}-claude`, this._claude, 3, 'right');
         this._usage = new UsageIndicator(this.path);
         Main.panel.addToStatusArea(`${this.uuid}-usage`, this._usage, 4, 'right');
+        this._shell = new ShellIndicator();
+        Main.panel.addToStatusArea(`${this.uuid}-shell`, this._shell, 5, 'right');
     }
 
     disable() {
@@ -1936,5 +2096,7 @@ export default class CpuThrottleWatchExtension extends Extension {
         this._claude = null;
         this._usage?.destroy();
         this._usage = null;
+        this._shell?.destroy();
+        this._shell = null;
     }
 }

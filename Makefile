@@ -14,7 +14,7 @@ INSTALL = $(HOME)/.local/share/gnome-shell/extensions/$(UUID)
 all: pack
 
 test:
-	@for t in selftest nettest histtest drawtest tigertest claudetest usagetest; do \
+	@for t in selftest nettest histtest drawtest tigertest claudetest usagetest shelltest; do \
 	  printf '%-10s ' $$t; \
 	  gjs -m $(SRC)/$$t.js 2>&1 | tail -1; \
 	done
@@ -107,7 +107,7 @@ reload: lint
 # produce a bundle while any suite is red.
 test-gate:
 	@fail=0; \
-	for t in selftest nettest histtest drawtest tigertest claudetest usagetest; do \
+	for t in selftest nettest histtest drawtest tigertest claudetest usagetest shelltest; do \
 	  out=$$(gjs -m $(SRC)/$$t.js 2>&1); \
 	  echo "$$out" | grep -q "ALL TESTS PASSED" || { echo "  RED: $$t"; echo "$$out" | grep FAIL; fail=1; }; \
 	done; \
