@@ -4,10 +4,11 @@
  * has already seen: each is tracked by byte offset and only the appended tail
  * is parsed. A partial trailing line is carried over to the next pass.
  *
- * Imports only GLib, so it runs under plain gjs for testing.
+ * Imports only GLib and Gio, so it runs under plain gjs for testing.
  */
 
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 
 export const ACTIVE_WINDOW_MS = 15 * 60_000;
 
@@ -158,6 +159,43 @@ function newState(slug, path) {
     };
 }
 
+/**
+ * Read `count` bytes starting at `offset`, without pulling in the whole file.
+ * Returns null if the file cannot be read. Short reads are looped over, since
+ * read_bytes() is permitted to return fewer bytes than asked for.
+ */
+function readTail(path, offset, count) {
+    if (count <= 0)
+        return '';
+    let stream = null;
+    try {
+        stream = Gio.File.new_for_path(path).read(null);
+        if (offset > 0)
+            stream.seek(offset, GLib.SeekType.SET, null);
+        const chunks = [];
+        let got = 0;
+        while (got < count) {
+            const b = stream.read_bytes(count - got, null);
+            const n = b.get_size();
+            if (n === 0)
+                break;            // EOF: file shrank under us
+            chunks.push(b.get_data());
+            got += n;
+        }
+        const buf = new Uint8Array(got);
+        let at = 0;
+        for (const c of chunks) {
+            buf.set(c, at);
+            at += c.length;
+        }
+        return new TextDecoder().decode(buf);
+    } catch {
+        return null;
+    } finally {
+        try { stream?.close(null); } catch { /* already gone */ }
+    }
+}
+
 /** List <dir>/<slug>/<file>.jsonl paths. */
 export function listTranscripts(root) {
     const out = [];
@@ -194,11 +232,6 @@ export function scanSessions(root, cache, now = Date.now()) {
 
     for (const {slug, path} of listTranscripts(root)) {
         seen.add(path);
-        let size = 0;
-        try {
-            const info = GLib.stat(path);
-            size = info ? 0 : 0;
-        } catch { /* fall through to read */ }
 
         let state = cache.get(path);
         if (!state) {
@@ -206,16 +239,19 @@ export function scanSessions(root, cache, now = Date.now()) {
             cache.set(path, state);
         }
 
-        let bytes;
+        // Stat before reading. This is the whole point of the offset cache:
+        // file_get_contents() pulls the entire transcript into memory, and
+        // with thousands of them (hundreds of MB each) that allocated over a
+        // gigabyte on every poll -- inside gnome-shell, whose next GC then
+        // froze the session for 10-15s on unlock. Measured 2026-12-16.
+        let size;
         try {
-            const [ok, data] = GLib.file_get_contents(path);
-            if (!ok)
-                continue;
-            bytes = data;
+            const info = Gio.File.new_for_path(path).query_info(
+                'standard::size', Gio.FileQueryInfoFlags.NONE, null);
+            size = info.get_size();
         } catch {
-            continue;
+            continue;              // vanished or unreadable
         }
-        size = bytes.length;
 
         if (size === state.offset)
             continue;              // untouched since last pass
@@ -223,8 +259,9 @@ export function scanSessions(root, cache, now = Date.now()) {
             Object.assign(state, newState(slug, path));
         }
 
-        const tail = bytes.slice(state.offset);
-        const text = new TextDecoder().decode(tail);
+        const text = readTail(path, state.offset, size - state.offset);
+        if (text === null)
+            continue;
         const {records, leftover} = parseJsonl(text);
         // Rewind to just before the truncated final line rather than saving
         // it: the next pass re-reads those bytes anyway, so carrying them as
