@@ -96,6 +96,19 @@ const TIGER_POLL_SECONDS = 60;
 const TIGER_PANEL_ICON = 'network-server-symbolic';
 const CLAUDE_MARK = 'claude-symbolic.svg';
 const CLAUDE_POLL_SECONDS = 30;
+
+/*
+ * Transcript offsets live at module scope so they survive disable()/enable().
+ * GNOME tears down every "session-modes": ["user"] extension on screen lock and
+ * rebuilds it on unlock, so a cache owned by the indicator meant each unlock
+ * started cold -- re-reading 6.5 GB across 3,347 transcripts on the shell's
+ * main loop, a fixed 10-20s freeze no matter how brief the lock. Measured
+ * 2026-12-20.
+ */
+const TRANSCRIPT_CACHE = new Map();
+
+/* Bytes one scan may read, so even a cold start cannot stall the compositor. */
+const CLAUDE_SCAN_BUDGET = 64 * 1024 * 1024;
 const USAGE_POLL_SECONDS = 300;
 const USAGE_TIMEOUT_SECONDS = 30;
 const SHELL_POLL_SECONDS = 30;
@@ -1485,7 +1498,7 @@ class ClaudeIndicator extends PanelMenu.Button {
 
         this._root = GLib.build_filenamev(
             [GLib.get_home_dir(), '.claude', 'projects']);
-        this._cache = new Map();
+        this._cache = TRANSCRIPT_CACHE;
         this._series = loadSeries('claude.json');
         this._rows = [];
 
@@ -1557,7 +1570,8 @@ class ClaudeIndicator extends PanelMenu.Button {
     _update() {
         let r;
         try {
-            r = scanSessions(this._root, this._cache);
+            r = scanSessions(this._root, this._cache, Date.now(),
+                             CLAUDE_SCAN_BUDGET);
         } catch (e) {
             this._verdict.text = `Could not read transcripts: ${e}`;
             return;

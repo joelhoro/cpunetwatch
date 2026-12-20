@@ -227,8 +227,10 @@ export function listTranscripts(root) {
  * Incremental scan. `cache` is a Map(path -> state) owned by the caller and
  * reused between polls; only bytes appended since last time are parsed.
  */
-export function scanSessions(root, cache, now = Date.now()) {
+export function scanSessions(root, cache, now = Date.now(),
+                             budgetBytes = Infinity) {
     const seen = new Set();
+    let spent = 0;
 
     for (const {slug, path} of listTranscripts(root)) {
         seen.add(path);
@@ -259,7 +261,16 @@ export function scanSessions(root, cache, now = Date.now()) {
             Object.assign(state, newState(slug, path));
         }
 
-        const text = readTail(path, state.offset, size - state.offset);
+        // Spread a cold scan over several passes. Every path is still put in
+        // `seen` above, so deferring a read never makes the prune below drop
+        // the entry. `spent > 0` guarantees forward progress on a file that is
+        // bigger than the whole budget by itself.
+        const want = size - state.offset;
+        if (spent > 0 && spent + want > budgetBytes)
+            continue;
+        spent += want;
+
+        const text = readTail(path, state.offset, want);
         if (text === null)
             continue;
         const {records, leftover} = parseJsonl(text);

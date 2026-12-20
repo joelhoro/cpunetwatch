@@ -207,4 +207,64 @@ t('today total equals the sum of per-session day buckets',
   totalTokens(r1.todayUsage),
   r1.sessions.reduce((n,s)=>n+(s.byDay[r1.today]?totalTokens(s.byDay[r1.today]):0),0));
 
+print('\n=== cold-scan byte budget ===');
+{
+    const root = GLib.build_filenamev([GLib.get_tmp_dir(), `cnwbudget-${Date.now()}`]);
+    const rec = (ts, inTok) => JSON.stringify({
+        timestamp: ts, cwd: '/home/joel/dev/demo', gitBranch: 'master',
+        message: {usage: {input_tokens: inTok, output_tokens: 0}},
+    }) + '\n';
+    const iso = new Date(`${localDay(Date.now())}T01:00:00`).toISOString();
+
+    // Three sessions, each a few hundred bytes of padded records.
+    const ids = ['aaaaaaaa-0000-0000-0000-000000000001',
+                 'aaaaaaaa-0000-0000-0000-000000000002',
+                 'aaaaaaaa-0000-0000-0000-000000000003'];
+    for (const [i, sid] of ids.entries()) {
+        const dir = GLib.build_filenamev([root, `-home-joel-dev-demo-${i}`]);
+        GLib.mkdir_with_parents(dir, 0o755);
+        GLib.file_set_contents(
+            GLib.build_filenamev([dir, `${sid}.jsonl`]),
+            rec(iso, 100).repeat(4));
+    }
+    const one = rec(iso, 100).length * 4;   // bytes per transcript
+
+    // A budget under one file still reads exactly one: forward progress is
+    // guaranteed so an oversized transcript can never wedge the scan.
+    const tight = new Map();
+    const p1 = scanSessions(root, tight, Date.now(), 1);
+    t('tiny budget still reads one transcript',
+      p1.sessions.filter(x => totalTokens(x.usage) > 0).length, 1);
+    t('tiny budget leaves the rest for later',
+      p1.sessions.filter(x => totalTokens(x.usage) === 0).length, 2);
+
+    // Deferred files are not pruned from the cache between passes.
+    t('every transcript is still tracked', tight.size, 3);
+
+    // Successive passes converge on the full set.
+    scanSessions(root, tight, Date.now(), 1);
+    const p3 = scanSessions(root, tight, Date.now(), 1);
+    t('three passes read all three',
+      p3.sessions.filter(x => totalTokens(x.usage) > 0).length, 3);
+
+    // A budget covering everything reads it in a single pass.
+    const roomy = new Map();
+    const all = scanSessions(root, roomy, Date.now(), one * 3 + 1024);
+    t('ample budget reads every transcript at once',
+      all.sessions.filter(x => totalTokens(x.usage) > 0).length, 3);
+
+    // Default budget is unlimited, matching the old two-argument behaviour.
+    const dflt = new Map();
+    const d2 = scanSessions(root, dflt);
+    t('default budget is unlimited',
+      d2.sessions.filter(x => totalTokens(x.usage) > 0).length, 3);
+
+    // Once everything is read, a further pass re-reads nothing: a warm cache
+    // is what keeps unlock cheap.
+    const before = d2.sessions.map(x => totalTokens(x.usage)).sort();
+    const d3 = scanSessions(root, dflt, Date.now(), 1);
+    t('warm cache needs no budget at all',
+      d3.sessions.map(x => totalTokens(x.usage)).sort(), before);
+}
+
 print(`\n${fail===0?'ALL TESTS PASSED':fail+' FAILURES'}  (${pass} passed)`);
